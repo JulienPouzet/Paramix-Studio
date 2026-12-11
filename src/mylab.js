@@ -5,7 +5,9 @@
  * the Studio only changes places of that dump so it runs on the Paradise board:
  *   - panel: our own init (Paradise panel, turned by 90 degrees) instead of the
  *     My Lab one; the frame push goes through the adapter: wheel button opens our
- *     settings (picture CROP or FIT, battery, sound, flash screen),
+ *     settings (picture modes, zoom, bands, battery, sound, flash screen), the
+ *     wheel moves or zooms the picture (its GPIO2 interrupt goes to the adapter),
+ *   - watchdogs fed while the loader waits at its start,
  *   - frame signal (TE) on P1.10 instead of P1.12,
  *   - buttons: A = +, B = OK, C = minus (P0.9, P0.11, P0.10), also for wake up,
  *   - pins: SPI0 on the Paradise pin group, wheel button and P2.3 as inputs,
@@ -24,7 +26,7 @@
 
 const MYLAB_PORT = true;                 // 1.7.7 test15: switch of the whole feature
 const SIZE = 0x1000000;
-const PDX_OFF = 0x1F0000, PDX_BOOT = 0x40000, PDX_MAX = 0x10000, PDX_VERSION = 2;
+const PDX_OFF = 0x1F0000, PDX_BOOT = 0x40000, PDX_MAX = 0x10000, PDX_VERSION = 3;
 const MAIN_PRAM = 0x101000;
 const SAVE_FROM = 0xCA0000, SAVE_TO = 0xE01000;   // My Lab progress and our settings (0xE00000), kept when a port is written over a port
 const X = (a) => 0x111000 + a - 0x10000000;         // game XIP -> flash
@@ -56,8 +58,9 @@ function branch(from, to, link) {
   return Uint8Array.of(h1 & 255, h1 >> 8, h2 & 255, h2 >> 8);
 }
 
-/* [flash offset, stock bytes, new bytes]; PRAM entries [offset, xor] go into the ciphertext */
-function patchList() {
+/* [flash offset, stock bytes, new bytes]; PRAM entries [offset, xor] go into the ciphertext. v: the adapter
+ * version (version 2 had no watchdog call and no wheel vector) */
+function patchList(v = PDX_VERSION) {
   const lcdMain = XIP_MAIN(PDX_OFF), lcdBoot = XIP_BOOT(PDX_BOOT);
   const p = [
     // frame signal (TE) P1.12 -> P1.10
@@ -67,7 +70,7 @@ function patchList() {
     [X(0x10067D6E), '1d20', '0a20'], [X(0x10067D7E), '1e20', '0b20'], [X(0x10067D8E), '1f20', '0920'],
     [X(0x10067DB4), '1d20', '0a20'], [X(0x10067DC0), '1e20', '0b20'], [X(0x10067DC8), '1f20', '0920'],
     [X(0x1001C426), '1d20', '0a20'], [X(0x1001C43A), '1e20', '0b20'], [X(0x1001C446), '1f20', '0920'],
-    // frame push -> adapter (wheel button: settings; CROP or FIT; battery), PWM start -> adapter (sound off)
+    // frame push -> adapter (wheel button: settings; picture modes; battery), PWM start -> adapter (sound off)
     [X(0x100537A4), '80b582b0', branch(XIP_MAIN(X(0x100537A4)), lcdMain + 20, false)],
     [X(0x1001A75C), '80b582b0', branch(XIP_MAIN(X(0x1001A75C)), lcdMain + 24, false)],
     // panel init -> adapter (game and loader)
@@ -94,6 +97,11 @@ function patchList() {
     [0x2560, '00000030'],                 // acknowledge 0x1000 -> 0x400
     [0xE385, '161517'],                   // key table (packed data): plus, OK, minus -> A, B, C
   ];
+  if (v >= 3) {
+    // loader's first init call -> watchdogs fed first (its panel init waits long)
+    p.push([B(0x100110C2), '04f093fc', branch(XIP_BOOT(B(0x100110C2)), lcdBoot + 28, true)]);
+    pram.push([0xB0, '0ef30d10']);      // GPIO2 vector (the wheel): default handler -> adapter +32
+  }
   return { p, pram };
 }
 
@@ -135,12 +143,17 @@ function build(rom, pdx = embedded()) {
 /*
  * 1.7.7 test22 MYLAB_ROM: a port opened in the Studio (read from the device) is turned back into the My Lab ROM it
  * was made of: patches and PRAM deltas undone, adapter, program list and rescue start out. Its pictures, programs and
- * saves stay in the image (the programs are cleared by the Studio before it places them again). Null when the port
- * was made with other patches (then it is not this Studio's port).
+ * saves stay in the image (the programs are cleared by the Studio before it places them again). The patches of each
+ * adapter version are tried, the newest first. Null when the port was made with other patches (then it is not this
+ * Studio's port).
  */
 function unport(port) {
   if (!isPort(port)) return null;
-  const img = new Uint8Array(port), { p, pram } = patchList();
+  for (let v = PDX_VERSION; v >= 2; v--) { const img = unpatch(port, v); if (img) return img; }
+  return null;
+}
+function unpatch(port, v) {
+  const img = new Uint8Array(port), { p, pram } = patchList(v);
   for (const [at, o, n] of p) {
     const old = hex(o), nu = typeof n === 'string' ? hex(n) : n;
     for (let i = 0; i < nu.length; i++) if (img[at + i] !== nu[i]) return null;

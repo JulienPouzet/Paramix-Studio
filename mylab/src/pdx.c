@@ -4,13 +4,17 @@
  * pdx_lcd: replaces the My Lab panel init. Sets the Paradise pins (panel on
  * the alternate SPI0 pin group, buttons A/B/C/wheel button as inputs with
  * pull-up, panel power and CS), resets the panel and sends the Paradise panel
- * init. The picture is turned by 90 degrees (MADCTL).
+ * init. The loader and the game run with their watchdogs on: every wait feeds
+ * them. The backlight stays off until the game shows its first picture.
  *
  * pdx_present (game only): replaces the My Lab frame push. Wheel button: our
- * settings screen. Picture CROP (middle 128 of the 160 columns, by the game's
- * own DMA) or FIT (the whole picture made smaller, 128 x 102, sent by us),
- * battery in the bar, sound on or off, flash screen. The settings live in the
- * flash sector 0xE00000 (written with the game's own flash routines).
+ * settings screen. Picture CROP, SCROLL (CROP moved with the wheel), FIT,
+ * SMOOTH (FIT with the pixels mixed), STRETCH (the whole screen) or ZOOM
+ * (between FIT and CROP, set with the wheel), bands around a smaller picture,
+ * battery in a band, sound on or off, flash screen. The picture is turned by
+ * us and sent line by line as the panel scans, from a blanking on (no tear on
+ * a still picture or a fade, only a little while the wheel moves it). The settings live in the flash sector 0xE00000 (written with the
+ * game's own flash routines).
  *
  * pdx_start_check: at switching on, C held for a second starts our flash app
  * from the rescue block (0xFF0000), so the Studio can always write again over
@@ -25,14 +29,19 @@ typedef unsigned int u32; typedef unsigned short u16; typedef unsigned char u8;
 #define BB(reg,bit) (*(volatile u32*)(0x42000000u + (((u32)(reg)-0x40000000u)<<5) + ((u32)(bit)<<2)))
 #define GPIO0 0x40018000u
 #define GPIO1 0x40019000u
+#define GPIO2 0x4001A000u
 #define PANEL 0x4000E000u
+#define PDX_MAIN 0x100DF000u   /* this block in the game's XIP window (flash 0x1F0000) */
 #ifndef MADCTL
 #define MADCTL 0x68u   /* BGR, rows/columns exchanged, columns mirrored: turned 90 degrees clockwise */
 #endif
 #define MAD_UP 0x08u   /* the Paradise's own direction (our screens) */
 
+/* the watchdogs of the loader and the game */
+void pdx_wdt(void){ REG(0x4000800Cu)=0x5AFA55AAu; REG(0x4000900Cu)=0x5AFA55AAu; }
 static void udelay(volatile u32 n){ while(n--) __asm__ volatile("nop"); }
-#define MS(x) udelay((u32)(x)*16000u)
+static void ms(u32 n){ while(n--){ pdx_wdt(); udelay(16000u); } }
+#define MS(x) ms((u32)(x))
 
 /* two bit fields per pin (mode 0x08, pull 0x34) */
 static void field2(u32 reg, u32 pin, u32 v){ u32 r=REG(reg); r&=~(3u<<(2*pin)); r|=(v&3u)<<(2*pin); REG(reg)=r; }
@@ -53,6 +62,21 @@ static void pads(void){
   REG(GPIO1+0x34)=0x55540140u;
   REG(0x45000020u) |= 2u;   /* SPI0 on the alternate pin group (P1), as on the Paradise */
 }
+
+/* ---- backlight: P0.7, PWM of CT32B2, high is light ----
+ * Off: P0.7 a GPIO output, low (as an input the board pulls it up, and a panel in reset or asleep is white).
+ * Timer 2 is not touched there: its clock may still be off (start check). */
+#define CT2 0x40002000u
+static void backlight(void){
+  REG(0x45000020u) |= 0x40u;
+  field2(GPIO0+0x08,7,2);
+  REG(CT2+0x00)=0; REG(CT2+0x34)=0;
+  REG(CT2+0x18)=0; REG(CT2+0x1C)=0; REG(CT2+0x20)=0; REG(CT2+0x24)=0; REG(CT2+0x14)=0;
+  REG(CT2+0x00)=2; REG(CT2+0x08)=0; REG(CT2+0x00)=0;
+  REG(CT2+0x14)=0x400u; REG(CT2+0x24)=0x17700u; REG(CT2+0x1C)=0; REG(CT2+0x14)=0;
+  REG(CT2+0x34)=0x00200002u; REG(CT2+0x00)=2; REG(CT2+0x3C)=0x1Fu; REG(CT2+0x00)=1;
+}
+static void backlight_off(void){ BB(GPIO0+0x00,7)=0; BB(GPIO0+0x04,7)=1; field2(GPIO0+0x08,7,0); }
 
 #define SPI_CTRL REG(PANEL+0x00)
 #define SPI_STAT REG(PANEL+0x0C)
@@ -102,40 +126,52 @@ static const u8 init_tab[] = {
 /* the game's window in the turned direction: logical columns are the panel rows (offset 1), rows the columns (offset 2) */
 static void win_crop(void){ win(1,128,2,129); }
 static void r_clear_all(void){
-  cmd1(0x36,MAD_UP); win(2,129,1,128); px_begin(); for(u32 i=0;i<128u*128u;i++) px(0); px_end();
+  cmd1(0x36,MAD_UP); win(2,129,1,128); px_begin(); for(u32 i=0;i<128u*128u;i++){ if(!(i&1023u)) pdx_wdt(); px(0); } px_end();
 }
 
 /* ---- run time values in the mailbox RAM ---- */
 #define ST ((volatile u32*)0x20000E00u)
-#define ST_MAGIC 0x31525850u   /* "PXR1" */
-enum { S_MAGIC, S_SET, S_WHEEL, S_FRAMES, S_SHOWN, S_BATMV };
-/* settings: bit 0 FIT, bit 1 battery bar, bit 2 sound off */
+#define ST_MAGIC 0x32525850u   /* "PXR2" */
+enum { S_MAGIC, S_SET, S_WHEEL, S_FRAMES, S_SHOWN, S_BATMV, S_PANEL, S_LIGHT, S_TEOFF,
+       S_ENC, S_DIR, S_EDGES, S_PAN, S_ZACC, S_ZSAVE };
+#define PANEL_UP 0x4C4E4150u   /* "PANL": the loader has just set the panel up */
+/* settings: bit 0 FIT, 1 battery, 2 sound off, 3 the other of the two (SCROLL, SMOOTH), 4 STRETCH, 5 ZOOM,
+ * 6-7 bands, 8-11 zoom level */
 #define SET_FIT 1u
 #define SET_BAT 2u
 #define SET_MUTE 4u
+#define SET_ALT 8u
+#define SET_STR 16u
+#define SET_ZOOM 32u
+#define SET_MASK 0xFFFu
+#define BANDS(s) (((s)>>6)&3u)   /* 0 black, 1 grey, 2 blue, 3 ambient */
+#define ZLEV(s) (((s)>>8)&15u)   /* 0..8: the 160 - 4 x level middle columns on the 128 of the screen */
 #define FLASH_SET 0x60E00000u
 #define SET_MAGIC 0x31535850u  /* "PXS1" */
 
 static u32 settings(void){
   if(ST[S_MAGIC]!=ST_MAGIC){
     const volatile u32* f=(const volatile u32*)FLASH_SET;
-    ST[S_SET] = f[0]==SET_MAGIC ? (f[1] & 7u) : 0u;
-    ST[S_WHEEL]=0; ST[S_FRAMES]=0; ST[S_SHOWN]=0xFFu; ST[S_BATMV]=0;
+    ST[S_SET] = f[0]==SET_MAGIC ? (f[1] & SET_MASK) : 0u;
+    ST[S_WHEEL]=0; ST[S_FRAMES]=0; ST[S_SHOWN]=0xFFu; ST[S_BATMV]=0; ST[S_TEOFF]=0;
+    ST[S_ENC]=0xFFu; ST[S_DIR]=0; ST[S_EDGES]=0; ST[S_PAN]=16u; ST[S_ZACC]=0; ST[S_ZSAVE]=0;
     ST[S_MAGIC]=ST_MAGIC;
   }
   return ST[S_SET];
 }
+static u32 saved(void){ const volatile u32* f=(const volatile u32*)FLASH_SET; return f[0]==SET_MAGIC ? (f[1] & SET_MASK) : 0xFFFFFFFFu; }
 /* the game's flash routines (core, v1.0.00): erase 4 KB, program */
 typedef u32 (*erase_f)(u32, u32, u32);
 typedef u32 (*prog_f)(u32, u32, u32, u32, u32);
 static void settings_save(u32 s){
+  if(s==saved()) return;
   u32 buf[64];
   for(u32 i=0;i<64u;i++) buf[i]=0xFFFFFFFFu;
   buf[0]=SET_MAGIC; buf[1]=s;
-  __asm__ volatile("cpsid i");
+  u32 pm; __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(pm) :: "memory");
   ((erase_f)0x34D1u)(0, FLASH_SET, 1);
   ((prog_f)0x3949u)(0, FLASH_SET, 256, (u32)buf, 1);
-  __asm__ volatile("cpsie i");
+  __asm__ volatile("msr primask, %0" :: "r"(pm) : "memory");
 }
 
 /* ---- 5x7 letters, our own ---- */
@@ -183,12 +219,10 @@ static void bat_text(char* s, u32 mv){
 }
 
 /* ---- the game's own driver (v1.0.00, game XIP) ---- */
-typedef void (*blit_f)(u32, u32, u32, u32, u32);
 typedef u32 (*ready_f)(u32);
 typedef void (*cfg_f)(u32);
 #define GAME_SPI_CFG 0x10068B57u
 typedef void (*pwm_off_f)(u32, u32);
-#define GAME_BLIT 0x10014D51u
 #define GAME_READY 0x10068B43u
 #define SPI_HANDLE 0x1801C920u
 /* ---- while the game runs, everything goes through the game's own display driver ----
@@ -216,15 +250,13 @@ static void g_win(u32 c0, u32 c1, u32 r0, u32 r1){
   u8 a[4]={0,(u8)c0,0,(u8)c1}, b[4]={0,(u8)r0,0,(u8)r1};
   g_cmd(0x2a,a,4); g_cmd(0x2b,b,4);
 }
-static void g_ramwr(void){ ((ramwr_f)G_RAMWR)(); }
-static void g_px(const u16* buf, u32 n){
-  g_width(16);
+static void g_ramwr(void){ ((ramwr_f)G_RAMWR)(); }   /* leaves the width at 8 bit */
+/* pixels, the width already 16 bit: the DMA started, not waited for */
+static void g_dma(const u16* buf, u32 n){
   ((gpio_f)G_GPIO)(5,1,2,1);
   ((dma_f)G_DMA)(SPI_HANDLE,(u32)buf,n);
-  wait_idle();
 }
-static void g_win_fit(void){ g_win(1+13,1+13+101,2,129); }
-static void g_win_crop(void){ g_win(1,128,2,129); }
+static void g_px(const u16* buf, u32 n){ g_width(16); g_dma(buf,n); wait_idle(); }
 static void fill_rows(u32 y0, u32 y1, u32 c){
   u16 b[128]; for(u32 i=0;i<128u;i++) b[i]=(u16)c;
   g_win(2,129,1+y0,1+y1); g_ramwr();
@@ -256,8 +288,45 @@ static u32 keys(void){ u32 d=REG(GPIO0+0x00); return (~d>>8) & 0xFu; }   /* bit 
 #define K_A 2u
 #define K_C 4u
 #define K_B 8u
-static void wdt(void){ REG(0x4000800Cu)=0x5AFA55AAu; REG(0x4000900Cu)=0x5AFA55AAu; }
-static void wait_free(void){ for(u32 n=0;n<3u;){ wdt(); MS(10); n = keys() ? 0 : n+1u; } }
+static void wait_free(void){ for(u32 n=0;n<3u;){ MS(10); n = keys() ? 0 : n+1u; } }
+static u32 wait_key(void){ u32 k; while(!(k=keys())) MS(10); MS(20); return k; }
+
+/* ---- the wheel: P2.0/P2.1, quadrature, 4 edges a detent ----
+ * The game sets both pins to another mode, where the data register does not follow them: they are made GPIO
+ * inputs with pull-up again at each use. A detent runs through its 4 states within a few ms, too fast to be read
+ * once a frame: the GPIO2 interrupt (IRQ 28, unused by the game) counts the edges. The Studio points its vector
+ * in the game's PRAM to pdx_wheel_irq (entry +32). It is only switched on when the vector does point there (on
+ * the game's default handler it would hang), else the wheel is read once a frame. */
+#define WHEEL_IRQ (1u<<28)
+#define WHEEL_VEC (PDX_MAIN+32u+1u)
+static void wheel_edge(u32 n){
+  static const signed char qd[16]={0,-1,1,0,1,0,0,-1,-1,0,0,1,0,1,-1,0};
+  u32 l=ST[S_ENC];
+  if(l<4u && n!=l){
+    int d=qd[(l<<2)|n];
+    if(d) ST[S_DIR]=(u32)d; else d=2*(int)ST[S_DIR];   /* a state skipped: two edges the last way */
+    ST[S_EDGES]=(u32)((int)ST[S_EDGES]+d);
+  }
+  ST[S_ENC]=n;
+}
+void pdx_wheel_irq(void){ REG(GPIO2+0x20)=3u; wheel_edge(REG(GPIO2) & 3u); }   /* cleared first: no edge lost */
+static void wheel_on(void){
+  field2(GPIO2+0x08,0,0); field2(GPIO2+0x08,1,0); REG(GPIO2+0x04) &= ~3u; field2(GPIO2+0x34,0,1); field2(GPIO2+0x34,1,1);
+  if((REG(0xE000E100u) & WHEEL_IRQ) && (REG(GPIO2+0x18) & 3u)) return;
+  u32 n=REG(GPIO2) & 3u;
+  if(((const volatile u32*)REG(0xE000ED08u))[16u+28u]!=WHEEL_VEC){ wheel_edge(n); return; }
+  ST[S_ENC]=n;
+  REG(GPIO2+0x0C) &= ~3u; REG(GPIO2+0x10) |= 3u; REG(GPIO2+0x20)=3u; REG(GPIO2+0x18) |= 3u;   /* both edges */
+  REG(0xE000E280u)=WHEEL_IRQ; REG(0xE000E100u)=WHEEL_IRQ;
+}
+/* the edges since the last call, + one way, - the other */
+static int wheel_step(void){
+  wheel_on();
+  u32 pm; __asm__ volatile("mrs %0, primask\n cpsid i" : "=r"(pm) :: "memory");
+  int d=(int)ST[S_EDGES]; ST[S_EDGES]=0;
+  __asm__ volatile("msr primask, %0" :: "r"(pm) : "memory");
+  return d;
+}
 
 void pdx_start_flash(void);
 #ifndef PDX_APPS
@@ -312,114 +381,270 @@ static void apps_menu(u32 n){
     }
     dirty=0;
     wait_free();
-    u32 k=0; while(!(k=keys())) { wdt(); MS(10); }
-    MS(20);
+    u32 k=wait_key();
     if(k & K_C) break;
     if(k & (K_A|K_WHEEL)){ dirty |= 1u<<row; row=(row+1u)%n; dirty |= 1u<<row; }
     if(k & K_B){ fill_rows(0,127,BG); text_row(60,"STARTING",FG,BG,40); app_start(app_off(row)); dirty |= 1u<<row; }
   }
 }
 #endif
+
+/* ---- picture modes ---- */
+enum { M_CROP, M_SCROLL, M_FIT, M_SMOOTH, M_STRETCH, M_ZOOM, M_COUNT };
+static const char mode_names[M_COUNT][9]={" CROP"," SCROLL"," FIT"," SMOOTH"," STRETCH"," ZOOM"};
+static const char band_names[4][9]={" BLACK"," GREY"," BLUE"," AMBIENT"};
+static const u16 band_col[4]={0x0000u,0x2945u,0x10A6u,0x0000u};
+static u32 mode_of(u32 s){ return (s&SET_ZOOM) ? M_ZOOM : (s&SET_STR) ? M_STRETCH : ((s&SET_FIT)<<1)|((s&SET_ALT)>>3); }
+static u32 mode_set(u32 s, u32 m){
+  s&=~(SET_FIT|SET_ALT|SET_STR|SET_ZOOM);
+  return m==M_ZOOM ? s|SET_ZOOM : m==M_STRETCH ? s|SET_STR : s|(m>>1)|((m&1u)<<3);
+}
+static u32 zoom_set(u32 s, u32 lv){ return (s&~(15u<<8))|(lv<<8); }
+
+/* the settings screen: A next, B change, C or the wheel button back */
 static void menu(void){
 #if PDX_APPS
-  enum { R_SCREEN, R_BAT, R_SOUND, R_PROGS, R_FLASH, R_EXIT };
-  static const char names[6][12] = { "SCREEN", "BATTERY", "SOUND", "PROGRAMS", "FLASH MODE", "EXIT" };
-  u32 na=apps_n(), nr=6u, dy=12u;
+  enum { R_SCREEN, R_ZOOM, R_BANDS, R_BAT, R_SOUND, R_PROGS, R_FLASH, R_EXIT };
+  static const char names[8][12] = { "SCREEN", "ZOOM", "BANDS", "BATTERY", "SOUND", "PROGRAMS", "FLASH MODE", "EXIT" };
+  u32 na=apps_n(), nr=8u;
 #else
-  enum { R_SCREEN, R_BAT, R_SOUND, R_FLASH, R_EXIT, R_PROGS=99 };
-  static const char names[5][12] = { "SCREEN", "BATTERY", "SOUND", "FLASH MODE", "EXIT" };
-  u32 na=0, nr=5u, dy=14u;
+  enum { R_SCREEN, R_ZOOM, R_BANDS, R_BAT, R_SOUND, R_FLASH, R_EXIT, R_PROGS=99 };
+  static const char names[7][12] = { "SCREEN", "ZOOM", "BANDS", "BATTERY", "SOUND", "FLASH MODE", "EXIT" };
+  u32 na=0, nr=7u;
 #endif
-  u32 s=settings(), s0=s, row=0, mv=bat_mv();
+  u32 s=settings(), row=0, mv=bat_mv();
+  if(ST[S_LIGHT]){ ST[S_LIGHT]=0; backlight(); }   /* opened before the game's first picture */
   g_cmd1(0x36,MAD_UP);
   for(;;){
   fill_rows(0,127,BG);
   text_row(4,"MY LAB",HI,BG,46);
   { char bt[16], l2[24]; u32 k=0; const char* a="BATTERY "; bat_text(bt,mv); while(*a) l2[k++]=*a++; for(const char* q=bt;*q;) l2[k++]=*q++; l2[k]=0; text_row(100,l2,FG,BG,4); }
   text_row(116,"A NEXT B SET C BACK",FG,BG,7);
-  u32 dirty=0x3Fu, again=0;
+  u32 dirty=0xFFu, again=0;
   for(;;){
     for(u32 i=0;i<nr;i++){
       if(!(dirty & (1u<<i))) continue;
-      char line[24]; u32 k=0; const char* n=names[i];
+      char line[24], zs[5]; u32 k=0; const char* n=names[i];
       int off = i==R_PROGS && !na;
       line[k++]= i==row ? '>' : ' '; line[k++]=' ';
       while(*n) line[k++]=*n++;
-      const char* v = i==R_SCREEN ? ((s&SET_FIT)?" FIT":" CROP") : i==R_BAT ? ((s&SET_BAT)?" ON":" OFF") : i==R_SOUND ? ((s&SET_MUTE)?" OFF":" ON") : off ? " NONE" : "";
+      const char* v = i==R_SCREEN ? mode_names[mode_of(s)] : i==R_BANDS ? band_names[BANDS(s)] : i==R_BAT ? ((s&SET_BAT)?" ON":" OFF") : i==R_SOUND ? ((s&SET_MUTE)?" OFF":" ON") : off ? " NONE" : "";
+      if(i==R_ZOOM){ u32 w=160u-4u*ZLEV(s); zs[0]=' '; zs[1]=(char)('0'+w/100u); zs[2]=(char)('0'+(w/10u)%10u); zs[3]=(char)('0'+w%10u); zs[4]=0; v=zs; }
       if(*v){ while(k<12u) line[k++]=' '; while(*v) line[k++]=*v++; }
       line[k]=0;
-      text_row(24+i*dy,line,i==row?HI:FG,BG,4);
+      text_row(16+i*9u,line,i==row?HI:FG,BG,4);
     }
     dirty=0;
     wait_free();
-    u32 k=0; while(!(k=keys())) { wdt(); MS(10); }
-    MS(20);
+    u32 k=wait_key();
     if(k & (K_C|K_WHEEL)) break;
     if(k & K_A){ dirty |= 1u<<row; row = (row+1u) % nr; dirty |= 1u<<row; }
     if(k & K_B){
       dirty |= 1u<<row;
-      if(row==R_SCREEN) s ^= SET_FIT;
+      if(row==R_SCREEN) s=mode_set(s,(mode_of(s)+1u)%M_COUNT);
+      else if(row==R_ZOOM) s=zoom_set(s,(ZLEV(s)+1u)%9u);
+      else if(row==R_BANDS) s=(s&~(3u<<6))|(((BANDS(s)+1u)&3u)<<6);
       else if(row==R_BAT) s ^= SET_BAT;
       else if(row==R_SOUND){ s ^= SET_MUTE; if(s & SET_MUTE) ((pwm_off_f)0x1001A7B1u)(7,0); }
 #if PDX_APPS
-      else if(row==R_PROGS){ if(!na) continue; if(s!=s0){ ST[S_SET]=s; settings_save(s); s0=s; } apps_menu(na); again=1; break; }
+      else if(row==R_PROGS){ if(!na) continue; ST[S_SET]=s; settings_save(s); apps_menu(na); again=1; break; }
 #endif
-      else if(row==R_FLASH){ if(s!=s0) settings_save(s); fill_rows(0,127,BG); pdx_start_flash(); }
+      else if(row==R_FLASH){ settings_save(s); fill_rows(0,127,BG); pdx_start_flash(); }
       else break;
     }
   }
   if(!again) break;
   }
   wait_free();
-  if(s!=s0){ ST[S_SET]=s; settings_save(s); }
+  ST[S_SET]=s; ST[S_ZSAVE]=0;
+  settings_save(s);
   clear_all();
-  ST[S_SHOWN]=0xFFu;   /* window and bars anew */
+  ST[S_SHOWN]=0xFFu;   /* window and bands anew */
 }
 
-/* the frame push of the game (r0 = its 128 x 160 picture, RGB565) */
-void pdx_present(const u16* buf){
+/* ---- the panel's TE (P1.10, once a vertical blanking) ----
+ * The game counts it in its TE interrupt (core 0x2524) and draws a frame every third one (0x10045020: count above
+ * 2, set to 0, frame drawn). A picture is sent from the next blanking on: the sending, about as fast as the panel's
+ * scan, then stays ahead of it. Interrupts masked: no wait (the count cannot move). No TE within about 50 ms: no
+ * wait for 300 frames, then again. */
+#define TE_COUNT (*(volatile u32*)0x1801BE10u)
+#define TE_MAX 400000u
+static void te_wait(void){
+  if(ST[S_TEOFF]){ ST[S_TEOFF]--; return; }
+  u32 pm; __asm__ volatile("mrs %0, primask" : "=r"(pm));
+  if(pm & 1u) return;
+  u32 c=TE_COUNT, g=0;
+  while(TE_COUNT==c && g<TE_MAX) g++;
+  if(g>=TE_MAX) ST[S_TEOFF]=300u;
+}
+
+/* RGB565 spread to 0x07E0F81F: the three channels mixed in one multiply (weights in 16ths, rounded) */
+static u32 sp(u32 c){ return (c|(c<<16))&0x07E0F81Fu; }
+static u32 mix(u32 u, u32 v, u32 a){ return ((u*a+v*(16u-a)+0x01004008u)>>4)&0x07E0F81Fu; }
+static u16 pk(u32 m){ return (u16)(m|(m>>16)); }
+static u16 darker(u16 c){ return pk((sp(c)*6u>>4)&0x07E0F81Fu); }
+
+/* One screen line in the panel's own direction (MAD_UP): pixel x of it is on the game's line 127-x (the picture
+ * turned here, not by MADCTL, so the lines go the way the panel scans). ox: the place along the game's 128 side;
+ * n, W, off: the picture's size (see present). */
+static void line(u16* row, const u16* buf, u32 mode, u32 ox, u32 n, u32 W, u32 off){
+  static const u8 wt[4]={13,10,6,3};   /* 5 -> 4: the share of the first of two source pixels, in 16ths */
+  if(mode==M_CROP || mode==M_SCROLL){
+    /* 128 of the 160 lines as they are */
+    const u16* p=buf+(off+127u)*128u+ox;
+    for(u32 x=0; x<128u; x++, p-=128) row[x]=*p;
+    return;
+  }
+  if(mode==M_FIT){
+    /* the nearest pixel: 160 -> 128, 128 -> 102 */
+    const u16* p=buf+(ox*128u+64u)/102u;
+    for(u32 x=0; x<128u; x++){ u32 oy=127u-x; row[x]=p[(oy+(oy>>2))*128u]; }
+    return;
+  }
+  if(mode==M_STRETCH){
+    /* the 160 side 5 -> 4 (the mean of the pixels covered), the 128 side as it is */
+    for(u32 x=0; x<128u; x++){
+      u32 oy=127u-x;
+      const u16* p=buf+((oy>>2)*5u+(oy&3u))*128u+ox;
+      row[x]=pk(mix(sp(p[0]),sp(p[128]),wt[oy&3u]));
+    }
+    return;
+  }
+  /* SMOOTH: 5 -> 4 both ways, the mean of the pixels covered. ZOOM: the W middle lines of the 160 on the 128 of
+   * the screen, the 128 side on n, two taps each way at the middle of the area covered (places in 16ths).
+   * q, e: the first tap along the line and its share; r, a: the same across. */
+  u32 q, e;
+  if(mode==M_SMOOTH){ q=(ox>>2)*5u+(ox&3u); e=wt[ox&3u]; }
+  else {
+    u32 ph=(2u*ox+1u)*1024u/n - 8u;
+    q=ph>>4; e=16u-(ph&15u);
+    if(q>=127u){ q=126u; e=0u; }
+  }
+  for(u32 x=0; x<128u; x++){
+    u32 oy=127u-x, r, a;
+    if(mode==M_SMOOTH){ r=(oy>>2)*5u+(oy&3u); a=wt[oy&3u]; }
+    else {
+      u32 pv=off*16u + (2u*oy+1u)*W/16u - 8u;
+      r=pv>>4; a=16u-(pv&15u);
+      if(r>=159u){ r=158u; a=0u; }
+    }
+    const u16* p=buf+r*128u+q;
+    row[x]=pk(mix(mix(sp(p[0]),sp(p[128]),a),mix(sp(p[1]),sp(p[129]),a),e));
+  }
+}
+
+/* The screen lines y0 .. y1-1, top to bottom: the picture on the lines c0 .. c0+n-1, the bands (AMBIENT) above
+ * and below its edge line, darker. Two line buffers: a line is worked out while the DMA sends the one before.
+ * Not inlined, so its buffers are not on the stack under the settings screen. */
+__attribute__((noinline)) static void push(const u16* buf, u32 mode, u32 y0, u32 y1, u32 c0, u32 n, u32 W, u32 off){
+  u16 rb[2][128];
+  const u16* sent=0;
+  u32 k=0;
+  for(u32 y=y0; y<y1; y++){
+    u32 band = y<c0 || y>=c0+n;
+    if(!band || y==0u || y==c0+n){   /* else a band line as the one before, sent again */
+      u16* row=rb[k]; k^=1u;
+      line(row,buf,mode,band ? (y ? n-1u : 0u) : y-c0,n,W,off);
+      if(band) for(u32 x=0; x<128u; x++) row[x]=darker(row[x]);
+      sent=row;
+    }
+    wait_idle();   /* the line before is out: its buffer is free again */
+    g_dma(sent,128);
+  }
+  wait_idle();
+}
+
+static void present(const u16* buf){
   u32 s=settings();
   /* wheel button: settings screen (on the press, once) */
   u32 w = keys() & K_WHEEL;
-  if(w && !ST[S_WHEEL]){ ST[S_WHEEL]=1; menu(); s=settings(); }
+  if(w && !ST[S_WHEEL]){ ST[S_WHEEL]=1; menu(); s=settings(); ST[S_EDGES]=0; }
   else if(!w) ST[S_WHEEL]=0;
-  u32 fit = s & SET_FIT;
-  if(ST[S_SHOWN]!=fit){
-    if(fit) clear_all();
-    g_cmd1(0x36,MADCTL);
-    if(fit) g_win_fit(); else g_win_crop();
-    ST[S_SHOWN]=fit; ST[S_FRAMES]=0;
+  u32 mode=mode_of(s);
+  if(mode!=M_SCROLL && mode!=M_ZOOM) ST[S_EDGES]=0;   /* turns while the wheel does nothing are dropped */
+  u32 off=16u;
+  if(mode==M_SCROLL){
+    /* the wheel moves the 128 lines over the 160, 2 per edge */
+    int pan=(int)ST[S_PAN] + 2*wheel_step();
+    pan = pan<0 ? 0 : pan>32 ? 32 : pan;
+    ST[S_PAN]=(u32)pan; off=(u32)pan;
   }
-  if(!fit){ ((blit_f)GAME_BLIT)(0,0,127,127,(u32)(buf+128u*16u)); return; }
-  /* FIT: the nearest pixel: 160 -> 128 across, 128 -> 102 down, one DMA per row */
-  u16 row[102];
+  if(mode==M_ZOOM){
+    /* the wheel sets the level, a detent (4 edges) a step; saved about 3 seconds after the last change */
+    int a=(int)ST[S_ZACC] + wheel_step(), lv=(int)ZLEV(s);
+    for(; a>=4; a-=4) if(lv<8) lv++;
+    for(; a<=-4; a+=4) if(lv>0) lv--;
+    ST[S_ZACC]=(u32)a;
+    if((u32)lv!=ZLEV(s)){ s=zoom_set(s,(u32)lv); ST[S_SET]=s; ST[S_ZSAVE]=1; }
+    else if(ST[S_ZSAVE] && ++ST[S_ZSAVE]>90u){ ST[S_ZSAVE]=0; settings_save(s); }
+  }
+  /* the picture: n lines across from c0 on; ZOOM shows the W middle lines of the 160 (off the first) */
+  u32 small = mode==M_FIT || mode==M_SMOOTH || mode==M_ZOOM;
+  u32 W = mode==M_ZOOM ? 160u-4u*ZLEV(s) : 160u;
+  u32 n = mode==M_ZOOM ? (16384u+W/2u)/W : small ? 102u : 128u, c0=(128u-n)/2u;
+  if(mode==M_ZOOM) off=(160u-W)/2u;
+  u32 bands=BANDS(s), amb = small && bands==3u;
+  u32 key = small ? (0x10000u|(n<<4)|bands) : 0u;
+  g_cmd1(0x36,MAD_UP);
+  if(ST[S_SHOWN]!=key){
+    if(small) fill_rows(0,127,band_col[bands]);
+    ST[S_SHOWN]=key; ST[S_FRAMES]=0;
+  }
+  u32 y0 = amb ? 0u : c0, y1 = amb ? 128u : c0+n;
+  g_win(2,129,1u+y0,y1);
+  te_wait();
   g_ramwr();
-  for(u32 oy=0; oy<128u; oy++){
-    const u16* r=buf+(oy+(oy>>2))*128u;
-    for(u32 ox=0; ox<102u; ox++) row[ox]=r[(ox*128u+64u)/102u];
-    g_px(row,102);
+  g_width(16);
+  push(buf,mode,y0,y1,c0,n,W,off);
+  /* battery in a band wide enough, about every 3 seconds (each frame on AMBIENT, which paints the bands anew) */
+  if((s & SET_BAT) && c0>=10u){
+    u32 fr=ST[S_FRAMES]++;
+    if(fr%50u==0u) ST[S_BATMV]=bat_mv();
+    if(amb || fr%50u==0u){
+      char bt[16]; bat_text(bt, ST[S_BATMV]);
+      text_row(128u-c0+(c0-8u)/2u,bt,FG,band_col[bands],4);
+    }
   }
-  /* battery in the lower bar, about every 3 seconds */
-  if((s & SET_BAT) && (ST[S_FRAMES]++ % 50u)==0u){
-    char bt[16]; bat_text(bt, bat_mv());
-    g_cmd1(0x36,MAD_UP); text_row(118,bt,FG,BG,4); g_cmd1(0x36,MADCTL); g_win_fit();
-  }
+}
+
+/* a picture with something in it (1 pixel in 64 looked at) */
+static u32 not_black(const u16* buf){
+  for(u32 y=4u;y<160u;y+=8u) for(u32 x=4u;x<128u;x+=8u) if(buf[y*128u+x]) return 1u;
+  return 0u;
+}
+/* the frame push of the game (r0 = its 128 x 160 picture, RGB565). After a panel init the backlight comes on with
+ * the first picture that is not all black (the game fades in from black), or after about 4 seconds. */
+void pdx_present(const u16* buf){
+  present(buf);
+  g_cmd1(0x36,MADCTL);   /* the game's own direction again, for anything it draws itself */
+  if(ST[S_LIGHT] && (not_black(buf) || ++ST[S_LIGHT]>240u)){ ST[S_LIGHT]=0; backlight(); }
 }
 
 /* sound: the game's PWM start, timer 7 is the sound; nothing while it is off */
 u32 pdx_sound_off(u32 timer){ return timer==7u && (settings() & SET_MUTE); }
 
+/* The panel init of the loader and of the game. The game's comes right after the loader's: then the panel is
+ * up already, and no reset and no SLPOUT are needed. */
 void pdx_lcd(void){
   __asm__ volatile("cpsid i");
+  pdx_wdt();
+  u32 pc; __asm__ volatile("mov %0, pc" : "=r"(pc));
+  u32 game = pc >= 0x10080000u;   /* the game's XIP window */
+  u32 up = game && ST[S_PANEL]==PANEL_UP;
+  ST[S_PANEL]=0;
   pads();
   spi_init();
-  BB(GPIO0+0x00,4)=1; MS(10); BB(GPIO0+0x00,4)=0; MS(20); BB(GPIO0+0x00,4)=1; MS(150);
-  cmd(0x11,0,0); MS(150);
+  backlight_off();
+  if(!up){
+    BB(GPIO0+0x00,4)=1; MS(10); BB(GPIO0+0x00,4)=0; MS(20); BB(GPIO0+0x00,4)=1; MS(150);
+    cmd(0x11,0,0); MS(150);
+  }
   const u8* p=init_tab;
   while(*p){ u8 c=p[0], n=p[1]; cmd(c,p+2,n); p+=2+n; }
   r_clear_all();
   cmd1(0x36,MADCTL); win_crop();
   cmd(0x29,0,0); MS(20);
+  if(game) ST[S_LIGHT]=1u; else ST[S_PANEL]=PANEL_UP;
   ST[S_SHOWN]=0xFFu;
   __asm__ volatile("cpsie i");
 }
@@ -442,6 +667,7 @@ void pdx_start_flash(void){
 }
 static int c_held(void){ return !(REG(GPIO0+0x00) & (1u<<10)); }
 void pdx_start_check(void){
+  backlight_off();
   BB(GPIO0+0x04,10)=0; field2(GPIO0+0x08,10,0); field2(GPIO0+0x34,10,1);
   MS(5);
   for(u32 i=0;i<50u;i++){ if(!c_held()) return; MS(20); }

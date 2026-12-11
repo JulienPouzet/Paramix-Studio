@@ -11,9 +11,11 @@ _entry:
   b.w boot_main           /* +4: replaces the loader's main (start check) */
   b.w boot_uart           /* +8: after the loader's UART setup: Paradise pulls */
   .ascii "PXML"           /* +12: marker */
-  .word  2                /* +16: version */
+  .word  3                /* +16: version */
   b.w pdx_present         /* +20: replaces the game's frame push */
   b.w sound_hook          /* +24: the game's PWM start */
+  b.w boot_init           /* +28: the loader's first init call: watchdogs fed first */
+  b.w pdx_wheel_irq       /* +32: GPIO2 interrupt (the wheel), its vector set in the game's PRAM */
 
 /* the loader's main, after the start check: init, run (both absolute in the
  * loader's XIP mapping) */
@@ -35,6 +37,7 @@ boot_uart:
   push {r4, lr}
   ldr r3, =0x4b29
   blx r3
+  bl pdx_wdt
   bl pdx_pulls
   pop {r4, pc}
   .ltorg
@@ -55,4 +58,15 @@ sound_hook:
   bx r12
 1:
   bx lr
+  .ltorg
+
+/* the loader's first init call (0x100159EC): it comes after the panel init and its long waits, so the watchdogs
+ * are fed first; its arguments are kept */
+  .thumb_func
+boot_init:
+  push {r0, r1, r2, r3, r12, lr}
+  bl pdx_wdt
+  pop {r0, r1, r2, r3, r12, lr}
+  ldr r12, =0x100159ed
+  bx r12
   .ltorg
